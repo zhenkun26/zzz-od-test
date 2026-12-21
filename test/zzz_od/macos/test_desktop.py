@@ -30,60 +30,57 @@ def hotkey_context(desktop, monkeypatch):
 
 
 @pytest.mark.parametrize('missing', ['辅助功能', '输入监控'])
-def test_hotkeys_start_once_after_permission_refresh(desktop, monkeypatch, hotkey_context, missing):
+def test_permission_refresh_never_enables_global_keys(desktop, monkeypatch, hotkey_context, missing):
     ctx = hotkey_context
+    ctx.run_context = Mock()
     states = {'辅助功能': True, '屏幕录制': False, '模拟输入': False, '输入监控': True}
     states[missing] = False
     monkeypatch.setattr(desktop, 'read_permissions', lambda: states)
-
+    watch = Mock()
+    monkeypatch.setattr(desktop, 'FocusWatch', watch)
     ctx._start_btn_listener()
-    ctx.btn_listener.start.assert_not_called()
-
+    assert not ctx.can_record_key(states)
     states[missing] = True
-    assert ctx.enable_authorized_listener(states)
-    assert ctx.enable_authorized_listener(states)
-    ctx.btn_listener.start.assert_called_once_with()
+    assert ctx.can_record_key(states)
+    ctx._start_btn_listener()
+    watch.assert_called_once()
+    ctx.btn_listener.start.assert_not_called()
+    ctx._stop_btn_listener()
+    watch.return_value.close.assert_called_once()
+    ctx._start_btn_listener()
+    watch.assert_called_once()
+    ctx.btn_listener.start.assert_not_called()
 
 
 @pytest.mark.timeout(5)
-@pytest.mark.parametrize('action', ['refresh', 'shutdown'])
-def test_hotkeys_serialize_start_with_desktop_actions(
-    desktop, monkeypatch, hotkey_context, action,
-):
+def test_shutdown_during_focus_watch_registration(desktop, monkeypatch, hotkey_context):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     ctx = hotkey_context
-    states = {'辅助功能': True, '输入监控': True}
-    monkeypatch.setattr(desktop, 'read_permissions', lambda: states)
-    starting, competing, resume = Event(), Event(), Event()
+    ctx.run_context = Mock()
+    monkeypatch.setattr(desktop, 'read_permissions', lambda: {})
+    started, resume = Event(), Event()
+    observer = Mock()
 
-    def slow_start():
-        starting.set()
+    def delayed_registration(*args):
+        started.set()
         assert resume.wait(2)
+        return observer
 
-    def desktop_action():
-        competing.set()
-        if action == 'refresh':
-            assert ctx.enable_authorized_listener(states)
-        else:
-            ctx._stop_btn_listener()
-
-    ctx.btn_listener.start.side_effect = slow_start
+    monkeypatch.setattr(desktop, 'FocusWatch', delayed_registration)
     with ThreadPoolExecutor(max_workers=2) as pool:
         init = pool.submit(ctx._start_btn_listener)
         try:
-            assert starting.wait(1)
-            other = pool.submit(desktop_action)
-            assert competing.wait(1)
-            with pytest.raises(TimeoutError):
-                other.result(timeout=0.05)
+            assert started.wait(1)
+            shutdown = pool.submit(ctx._stop_btn_listener)
         finally:
             resume.set()
         init.result()
-        other.result()
-    ctx.btn_listener.start.assert_called_once_with()
-    assert ctx.btn_listener.stop.call_count == (1 if action == 'shutdown' else 0)
+        shutdown.result()
+    observer.close.assert_called_once()
+    ctx.btn_listener.start.assert_not_called()
+    ctx.btn_listener.stop.assert_called_once()
 
 
 def test_refresh_updates_permission_text_settings_link_and_key_recording(desktop, monkeypatch):
@@ -93,7 +90,7 @@ def test_refresh_updates_permission_text_settings_link_and_key_recording(desktop
     opener = Mock()
     monkeypatch.setattr(desktop.QDesktopServices, 'openUrl', opener)
 
-    card.ctx.enable_authorized_listener.return_value = False
+    card.ctx.can_record_key.return_value = False
     desktop.DesktopPermissionCard.refresh(card)
     card.key_recording_available.emit.assert_called_with(False)
     card.privacy_button.setVisible.assert_called_with(True)
@@ -103,7 +100,7 @@ def test_refresh_updates_permission_text_settings_link_and_key_recording(desktop
     assert opener.call_args.args[0].toString().endswith('?Privacy_ListenEvent')
 
     states['输入监控'] = True
-    card.ctx.enable_authorized_listener.return_value = True
+    card.ctx.can_record_key.return_value = True
     desktop.DesktopPermissionCard.refresh(card)
     card.key_recording_available.emit.assert_called_with(True)
     card.privacy_button.setVisible.assert_called_with(False)
@@ -167,15 +164,11 @@ def test_script_settings_use_mac_controls_and_permission_gated_recording(desktop
 
     states['输入监控'] = True
     page.on_interface_shown()
-    assert page.key_group.isEnabled()
+    assert not page.key_group.isEnabled()
+    assert page.key_group.isHidden()
     page.key_debug_input.btn.click()
-    listener.return_value.start.assert_called_once()
-    old_key = ctx.env_config.key_debug
-    page.key_debug_input._on_key_press('f6')
-    assert ctx.env_config.key_debug == 'f6'
-    listener.return_value.stop.assert_called_once()
+    listener.assert_not_called()
     assert ctx.env_config.file_path is None
-    page.key_debug_input._on_key_signal(old_key)
 
     # 页面只负责提交重载，线程行为由下面的启动与重载测试覆盖。
     reload_config = Mock()

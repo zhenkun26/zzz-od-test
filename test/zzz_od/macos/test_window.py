@@ -15,6 +15,7 @@ if sys.platform != 'darwin':
     pytest.skip('需要 macOS 云客户端适配', allow_module_level=True)
 
 from zzz_od.macos.controller import MacButtons
+from zzz_od.macos.input_gate import InputGate
 from zzz_od.macos.window import CloudWindow, Viewport
 
 
@@ -49,11 +50,11 @@ def test_no_input_after_focus_loss_or_black_frame(monkeypatch, viewport):
     assert win.input_view() is None
     assert win.input_view() is None
     capture.assert_called_once()
-    buttons = SimpleNamespace(window=win, reset=Mock())
+    buttons = SimpleNamespace(window=win, gate=InputGate(), _drain=Mock())
     monkeypatch.setattr(win, 'input_view', lambda: None)
     with pytest.raises(RuntimeError):
         MacButtons.require_view(buttons)
-    buttons.reset.assert_called_once()
+    buttons._drain.assert_called_once_with(expected=0)
 
 
 @pytest.fixture

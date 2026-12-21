@@ -22,13 +22,14 @@ if sys.platform != 'darwin':
 
 from zzz_od.macos import controller as mac
 from zzz_od.macos.controller import MacButtons, MacController, _CloudKeyboard
+from zzz_od.macos.input_gate import InputGate
 from zzz_od.macos.window import Viewport
 
 
 def test_repeated_world_shortcut_clicks_visible_entry(viewport):
     ctrl = object.__new__(MacController)
     ctrl._last_shortcut = None
-    ctrl.btn_controller = MagicMock()
+    ctrl.btn_controller = MagicMock(gate=InputGate())
     ctrl.btn_controller.require_view.return_value = viewport
     ctrl._mouse_down = Mock(return_value=nullcontext())
     p = Point(80, 45)
@@ -50,6 +51,8 @@ def test_native_editor_commits_once(monkeypatch, viewport, native, interrupted_a
     editor = object() if native else None
     key = object.__new__(_CloudKeyboard)
     key.require_view = Mock(return_value=viewport)
+    key.gate = InputGate()
+    key.buttons = SimpleNamespace(_owners={})
     write, tap = Mock(), Mock()
 
     def focused_editor(_):
@@ -79,13 +82,18 @@ def test_native_editor_commits_once(monkeypatch, viewport, native, interrupted_a
 
 def test_transient_window_loss_waits_for_fresh_frame(monkeypatch):
     ctrl = object.__new__(MacController)
-    ctrl.game_win, ctrl.btn_controller = Mock(), Mock()
+    ctrl.game_win, ctrl.btn_controller = Mock(), Mock(gate=InputGate())
+    def reset(expected):
+        assert expected == ctrl.gate.generation
+        ctrl.gate.generation += 1
+        return True
+    ctrl.btn_controller.reset_if_current.side_effect = reset
     ctrl.game_win.is_win_valid = True
     image = np.ones((1080, 1920, 3), dtype=np.uint8)
     ctrl.game_win.capture.side_effect = (None, image)
     monkeypatch.setattr('zzz_od.macos.controller.time.sleep', lambda _: None)
     assert ctrl.get_screenshot() is image
-    ctrl.btn_controller.reset.assert_called_once()
+    ctrl.btn_controller.reset_if_current.assert_called_once_with(0)
     assert not image[:24, 1680:].any()
 
 
@@ -163,7 +171,7 @@ def test_missing_frame_policy_is_scoped_to_one_operation_thread(monkeypatch):
     frame = np.ones((2, 3, 3), dtype=np.uint8)
     capture = Mock(side_effect=[frame, None, None, None])
     controller.game_win = SimpleNamespace(capture=capture, is_win_valid=False)
-    controller.btn_controller = Mock()
+    controller.btn_controller = Mock(gate=InputGate())
     op = Operation(SimpleNamespace(controller=controller))
     monkeypatch.setattr(op, '_after_round_wait', lambda **_: None)
 
@@ -213,7 +221,7 @@ def test_nodes_with_their_own_capture_policy(controller_class, need_window, auto
 def test_locked_cursor_uses_game_shortcut(viewport, action, key):
     ctrl = object.__new__(MacController)
     ctrl._last_shortcut = None
-    ctrl.btn_controller = MagicMock()
+    ctrl.btn_controller = MagicMock(gate=InputGate())
     ctrl.btn_controller.require_view.return_value = viewport
     assert ctrl.click(Point(20, 30), pc_alt=True, gamepad_key=action)
     ctrl.btn_controller.press.assert_called_once_with(key, 0.1)
@@ -224,7 +232,7 @@ def test_locked_cursor_uses_game_shortcut(viewport, action, key):
 @pytest.mark.parametrize('pc_alt', [False, True])
 def test_missed_event_area_click_retries_without_mouse_down(monkeypatch, viewport, pc_alt):
     controller = object.__new__(MacController)
-    buttons = MagicMock()
+    buttons = MagicMock(gate=InputGate())
     controller.btn_controller = buttons
     buttons.require_view.return_value = viewport
     # 云客户端仍锁定光标，系统没有把指针移动到请求的事件区域。
@@ -251,7 +259,7 @@ def test_missed_event_area_click_retries_without_mouse_down(monkeypatch, viewpor
 
 def test_resize_between_move_and_press_sends_no_mouse_down(viewport):
     ctrl = object.__new__(MacController)
-    ctrl.btn_controller = MagicMock()
+    ctrl.btn_controller = MagicMock(gate=InputGate())
     ctrl.btn_controller.require_view.side_effect = [viewport, None]
     assert ctrl.click(Point(12, 15)) is False
     ctrl.btn_controller.press.assert_not_called()
@@ -260,7 +268,7 @@ def test_resize_between_move_and_press_sends_no_mouse_down(viewport):
 @pytest.mark.parametrize('device_error', [RuntimeError, OSError])
 def test_mouse_device_error_propagates_and_releases_alt(monkeypatch, viewport, device_error):
     ctrl = object.__new__(MacController)
-    ctrl.btn_controller = MagicMock()
+    ctrl.btn_controller = MagicMock(gate=InputGate())
     ctrl.btn_controller.require_view.return_value = viewport
     cursor = PropertyMock(side_effect=device_error('模拟设备故障'))
     monkeypatch.setattr(type(ctrl.btn_controller.mouse), 'position', cursor, raising=False)
@@ -353,6 +361,8 @@ def test_drag_rejects_out_of_bounds_before_press(input_controller, start, end):
 
 def test_direct_mouse_press_outside_game_keeps_cursor(viewport):
     buttons = object.__new__(MacButtons)
+    buttons.gate = InputGate()
+    buttons._owners = {}
     buttons.require_view = lambda: viewport
     buttons.mouse = MagicMock()
     buttons.mouse.position = (2, 3)
@@ -366,7 +376,7 @@ def test_relative_motion_does_not_run_into_window_edge(monkeypatch):
     view = Viewport(9, Rect(0, 0, 160, 90), Rect(0, 0, 160, 90), 160, 90)
     ctrl = object.__new__(mac.MacController)
     ctrl.standard_width, ctrl.standard_height = 160, 90
-    ctrl.btn_controller = Mock()
+    ctrl.btn_controller = Mock(gate=InputGate())
     ctrl.btn_controller.require_view.return_value = view
     post = Mock()
     monkeypatch.setattr(mac.cg, 'CGEventPost', post)
@@ -393,7 +403,7 @@ def test_relative_motion_does_not_run_into_window_edge(monkeypatch):
 def test_wheel_keeps_direction_and_notches(monkeypatch, down):
     view = Viewport(12, Rect(1, 4, 161, 94), Rect(1, 4, 161, 94), 160, 90)
     ctrl = object.__new__(mac.MacController)
-    ctrl.btn_controller = Mock()
+    ctrl.btn_controller = Mock(gate=InputGate())
     ctrl.btn_controller.require_view.return_value = view
     post = Mock()
     monkeypatch.setattr(mac.cg, 'CGEventPost', post)
@@ -416,7 +426,7 @@ def test_start_reports_permission_or_activation_failure(monkeypatch, trusted, re
     ctrl = object.__new__(MacController)
     ctrl.game_win = MagicMock(is_win_valid=True)
     ctrl.game_win.active.return_value = False
-    ctrl.btn_controller = MagicMock()
+    ctrl.btn_controller = MagicMock(gate=InputGate())
     monkeypatch.setattr(mac.ax, 'AXIsProcessTrusted', lambda: trusted)
     monkeypatch.setattr(mac.cg, 'CGPreflightPostEventAccess', lambda: True)
     monkeypatch.setattr(mac.cg, 'CGPreflightScreenCaptureAccess', lambda: True)
