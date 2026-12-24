@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -72,7 +72,7 @@ def _load_controller():
              CGEventSetLocation=Mock())
         stub('pynput', keyboard=SimpleNamespace(Controller=Device, Listener=Mock,
              Key=Enum('Key', 'enter alt cmd'),
-             KeyCode=type('Code', (), dict(from_vk=int, from_char=ord))),
+             KeyCode=type('Code', (), {'from_vk': int, 'from_char': ord})),
              mouse=SimpleNamespace(Controller=Device, Button=Enum('Button', 'left')))
         stub('one_dragon.utils.log_utils', log=Mock())
         stub('one_dragon.utils', log_utils=sys.modules['one_dragon.utils.log_utils'])
@@ -140,10 +140,8 @@ class InputTests(unittest.TestCase):
                 yield future
             finally:
                 unblock.set()
-            try:
+            with suppress(self.mac.InputUnavailable):
                 future.result(timeout=3)
-            except self.mac.InputUnavailable:
-                pass
 
     def test_oracle_rejects_missing_and_extra_up(self):
         ok = [('down', 119), ('up', 119), ('down', 119)]
@@ -151,13 +149,59 @@ class InputTests(unittest.TestCase):
         self.assertFalse(valid_history(ok[::2]))
         self.assertFalse(valid_history(ok + [ok[1]]))
 
-    def test_old_timer(self):
-        with self.parked(self.b.press, 'w', .125):
+    def test_old_timer(self) -> None:
+        with self.parked(self.b.press, 'w', .125) as pending:
             self.b.reset()
             self.b.press('w')
         self.assertTrue(valid_history(self.keys.events), self.keys.events)
+        self.assertIsInstance(pending.exception(), self.mac.InputUnavailable)
+        self.assertTrue(self.b.is_held('w'))
         self.b.release('w')
         self.assertFalse(self.b.is_held('w'))
+
+    def test_cursor_drift_during_final_window_check_cancels_click(self) -> None:
+        target = (3, 4)
+        drifted = (80, 90)
+
+        def verify_window() -> SimpleNamespace:
+            # 窗口复核可能等待新帧，期间用户可以把指针移到同一窗口的另一个按钮。
+            if press.called and self.b.mouse.position == target:
+                self.b.mouse.position = drifted
+            return self.view
+
+        with patch.object(self.b, 'press', wraps=self.b.press) as press:
+            self.b.window.input_view.side_effect = verify_window
+            clicked = self.ctrl.click(target)
+        self.assertEqual(self.b.mouse.position, drifted)
+        self.assertEqual(self.b.mouse.events, [])
+        self.assertFalse(clicked)
+
+    def test_cloud_start_uses_native_button_without_moving_the_pointer(self) -> None:
+        area = SimpleNamespace(text='开始游戏', rect=SimpleNamespace(x1=10, y1=20, x2=50, y2=60))
+        loader = SimpleNamespace(current_screen_name='云绝区零-首页', get_area=Mock(return_value=area))
+        self.ctrl.cloud_session = SimpleNamespace(ctx=SimpleNamespace(screen_loader=loader))
+        pos = SimpleNamespace(x=30, y=40)
+        self.view.point = lambda point: (point.x, point.y)
+        pointer = self.b.mouse.position
+        resolve = self.ctrl.game_win.native_button
+        button = object()
+        resolve.side_effect = [None, button, button]
+        with patch.object(self.mac.ax, 'AXUIElementPerformAction', create=True) as press:
+            press.side_effect = [0, -25204]
+            self.assertFalse(self.ctrl.click(pos))
+            press.assert_not_called()
+            self.assertTrue(self.ctrl.click(pos))
+            resolve.assert_called_with(self.view, (30, 40), area.text)
+            press.assert_called_once_with(button, 'AXPress')
+            # 超时后重试节点不能再次提交，尤其不能改发物理点击。
+            self.assertFalse(self.ctrl.click(pos))
+            self.assertFalse(self.ctrl.click(pos))
+            self.assertEqual(press.call_count, 2)
+            self.assertEqual(self.b.mouse.events, [])
+            self.assertEqual(self.b.mouse.position, pointer)
+            loader.current_screen_name = '大世界-普通'
+            self.assertTrue(self.ctrl.click(pos))
+            self.assertEqual([event for event, _ in self.b.mouse.events], ['down', 'up'])
 
     def test_mouse_and_alt_held_by_new_action(self):
         for alt in (False, True):
@@ -205,9 +249,8 @@ class InputTests(unittest.TestCase):
         self.assertEqual(self.keys.events[-1], ('up', 119))
 
     def test_alias_conflict(self):
-        with self.parked(self.b.press, 'vk_6', .125):
-            with self.assertRaises(RuntimeError):
-                self.b.press('vk_06')
+        with self.parked(self.b.press, 'vk_6', .125), self.assertRaises(RuntimeError):
+            self.b.press('vk_06')
         self.assertEqual(self.keys.events, [('down', 6), ('up', 6)])
 
     def test_editor_changed_from_none(self):
@@ -239,6 +282,30 @@ class InputTests(unittest.TestCase):
         self.b.shutdown()
         with self.assertRaises(RuntimeError):
             self.b.resume()
+
+    def test_cross_thread_cleanup_after_stop_does_not_release_twice(self) -> None:
+        # 运行槽先同步松键，战斗上下文随后会在另一个线程逐个清理动作键。
+        self.b.gate.worker = threading.current_thread()
+        self.b.press('w')
+        with ThreadPoolExecutor(max_workers=1) as cleanup:
+            with self.assertRaises(self.mac.InputUnavailable):
+                cleanup.submit(self.b.release, 'w').result(timeout=3)
+            self.assertTrue(self.b.is_held('w'))
+            self.b.suspend()
+            cleanup.submit(self.b.release, 'w').result(timeout=3)
+            self.b.shutdown()
+            cleanup.submit(self.b.release, 'mouse_left').result(timeout=3)
+        self.assertEqual(self.keys.events, [('down', 119), ('up', 119)])
+        self.assertEqual(self.b.mouse.events, [])
+        self.assertFalse(self.b.faulted)
+
+    def test_late_activation_request_cannot_raise_a_background_window(self) -> None:
+        self.ctrl.game_win.layout.return_value = None
+        with self.assertRaises(self.mac.InputUnavailable):
+            self.ctrl.active_window()
+        self.ctrl.game_win.layout.assert_called_once_with(foreground=True)
+        self.ctrl.game_win.active.assert_not_called()
+        self.ctrl.game_win.open.assert_not_called()
 
     def test_old_explicit_release_after_new_owner(self) -> None:
         def first_owner() -> None:

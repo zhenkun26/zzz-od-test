@@ -23,6 +23,7 @@ def service(tmp_path):
     spec = importlib.util.spec_from_file_location('mac_service', script)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.STATE = tmp_path
     mod.PID_FILE = tmp_path / 'server.json'
     mod.LOG = tmp_path / 'server.log'
     return mod
@@ -34,6 +35,171 @@ def test_duplicate_start_keeps_managed_process(service):
     service.subprocess = Mock()
     service.start()
     service.subprocess.Popen.assert_not_called()
+
+
+def test_focus_requires_permission_and_verified_window_without_starting_tasks(
+    service, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zzz_od.macos import permissions, window
+
+    monkeypatch.setattr(sys, 'argv', ['onedragon', 'focus'])
+    authorized = {'辅助功能': False}
+    monkeypatch.setattr(permissions, 'read_permissions', lambda: authorized)
+    restore = Mock(side_effect=[False, True])
+    monkeypatch.setattr(window.CloudWindow, 'restore_foreground', restore)
+    service.api = Mock()
+    with pytest.raises(SystemExit, match='辅助功能'):
+        service.main()
+    restore.assert_not_called()
+    authorized['辅助功能'] = True
+    with pytest.raises(SystemExit, match='前台窗口'):
+        service.main()
+    service.main()
+    assert restore.call_count == 2
+    service.api.assert_not_called()
+
+
+def test_background_is_local_and_excludes_foreground_commands(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zzz_od.macos import background_input
+
+    run = Mock(return_value={'status': 'completed'})
+    monkeypatch.setattr(background_input, 'run_background', run)
+    service.api = Mock()
+    monkeypatch.setattr(sys, 'argv', ['onedragon', 'background'])
+    service.main()
+    assert run.call_args.args[0] == 'status'
+    with service._exclusive_start():
+        for command in ('background', 'gui', 'start'):
+            monkeypatch.setattr(sys, 'argv', ['onedragon', command])
+            with pytest.raises(SystemExit, match='正在运行'):
+                service.main()
+    monkeypatch.setattr(sys, 'argv', ['onedragon', 'background', 'charge_plan'])
+    with pytest.raises(SystemExit, match='仅支持'):
+        service.main()
+    run.assert_called_once()
+    service.api.assert_not_called()
+
+
+def test_reconnect_requires_full_flag_and_active_task(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    from zzz_od.macos import background_input
+
+    execute = Mock(return_value={'status': 'completed'})
+    monkeypatch.setattr(background_input, 'run_background', execute)
+    for arguments in (
+        ['background', 'daily', '--rec'], ['background', 'status', '--reconnect'],
+        ['background', '--reconnect'], ['run', 'coffee', '--reconnect'],
+    ):
+        monkeypatch.setattr(sys, 'argv', ['onedragon', *arguments])
+        with pytest.raises(SystemExit):
+            service.main()
+    execute.assert_not_called()
+    for task in ('daily', 'map', 'signin'):
+        for flags in ([], ['--reconnect']):
+            monkeypatch.setattr(sys, 'argv', ['onedragon', 'background', task, *flags])
+            service.main()
+            assert execute.call_args.args[0] == task
+            assert execute.call_args.kwargs['reconnect'] is bool(flags)
+
+
+def test_display_inventory_uses_no_service_or_game(
+    service, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from zzz_od.macos import background_display
+    from zzz_od.macos.background import Blocked
+    from zzz_od.macos.background_display import Display, Edges
+
+    unused = Mock(side_effect=AssertionError('inventory must not contact the game'))
+    for name in ('api', 'managed_process', '_background', '_exclusive_start', 'start'):
+        monkeypatch.setattr(service, name, unused)
+    primary = Display(1, Edges(0, 0, 1920, 1080), True, False, True, False, (3840, 2160), 0, 7)
+    secondary = Display(23, Edges(-1600, -20, 0, 880), False, False, True, False, (1600, 900), 0, 8)
+    read = Mock(side_effect=[(primary,), (primary, secondary), Blocked('display_query_failed')])
+    monkeypatch.setattr(background_display, 'read_displays', read)
+    monkeypatch.setattr(sys, 'argv', ['onedragon', 'displays'])
+    service.main()
+    assert not json.loads(capsys.readouterr().out)['displays'][0]['eligible']
+    service.main()
+    candidate = json.loads(capsys.readouterr().out)['displays'][1]
+    assert candidate['eligible'] and candidate['id'] == 23
+    assert candidate['bounds'] == {'x': -1600, 'y': -20, 'width': 1600, 'height': 900}
+    with pytest.raises(SystemExit) as failure:
+        service.main()
+    assert failure.value.code == 2
+    assert json.loads(capsys.readouterr().out) == {'status': 'blocked', 'reason': 'display_query_failed'}
+    unused.assert_not_called()
+
+
+def test_display_selector_never_falls_back_to_default_device(
+    service, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zzz_od.macos import background_input
+
+    forbidden = Mock(side_effect=AssertionError('forbidden dispatch'))
+    for name in ('_displays', '_store_replay', 'api', 'managed_process', 'start'):
+        monkeypatch.setattr(service, name, forbidden)
+    run = Mock(return_value={'status': 'completed'})
+    monkeypatch.setattr(background_input, 'run_background', run)
+    for args in (
+        ['displays', 'extra'], ['displays', '--display', '42'], ['displays', '--reconnect'],
+        ['focus', '--display', '42'], ['run', 'coffee', '--display', '42'],
+        ['background', 'random_play', '--replay', '--display', 'secondary'],
+        ['background', 'random_play', '--display', '42'], ['background', 'daily', '--display', '0'],
+        ['background', 'map', '--display', '42', '--display', '43'], ['background', '--dis', '42'],
+        ['background', 'status', '--display', 'primary'], ['background', '--display', '3.4'],
+        ['background', 'map', '--display', '42', '--replay'],
+    ):
+        monkeypatch.setattr(sys, 'argv', ['onedragon', *args])
+        with pytest.raises(SystemExit) as failure:
+            service.main()
+        assert failure.value.code == 2
+    run.assert_not_called()
+    for task, flags in (('status', []), ('map', ['--reconnect']), ('daily', []), ('signin', ['--reconnect'])):
+        monkeypatch.setattr(sys, 'argv', ['onedragon', 'background', task, '--display', '42', *flags])
+        service.main()
+        assert run.call_args.args[0] == task
+        assert run.call_args.kwargs == {'display': '42', 'reconnect': bool(flags)}
+    monkeypatch.setattr(sys, 'argv', ['onedragon', 'background', '--display', 'secondary'])
+    service.main()
+    assert run.call_args.args[0] == 'status'
+    assert run.call_args.kwargs == {'display': 'secondary', 'reconnect': False}
+    forbidden.assert_not_called()
+
+
+def test_store_replay_is_dispatched_before_any_device_or_service_check(
+    service, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from zzz_od.macos import background_input, background_replay
+    from zzz_od.macos.background import Task
+
+    unavailable = Mock(side_effect=AssertionError('offline arguments reached the live entry'))
+    for name in ('api', 'managed_process', '_exclusive_start', '_background', 'start'):
+        monkeypatch.setattr(service, name, unavailable)
+    for name in ('CloudWindow', 'BackgroundInput', '_front_pid', '_cursor'):
+        monkeypatch.setattr(background_input, name, unavailable)
+    args = ['onedragon', 'background', 'random_play']
+    run = Mock(return_value={'status': 'replayed', 'mode': 'replay', 'input_pairs': 0})
+    monkeypatch.setattr(background_replay, 'replay_random_play', run)
+    for values in (
+        args, [*args, '--rep'], [*args, '--reconnect'], [*args, '--replay', '--reconnect'],
+        ['onedragon', 'background', 'signin', '--replay'], ['onedragon', 'run', 'random_play', '--replay'],
+        ['onedragon', 'background', '--replay'],
+    ):
+        monkeypatch.setattr(sys, 'argv', values)
+        with pytest.raises(SystemExit) as error:
+            service.main()
+        assert error.value.code == 2
+    run.assert_not_called()
+    monkeypatch.setattr(sys, 'argv', [*args, '--replay'])
+    service.main()
+    assert json.loads(capsys.readouterr().out)['status'] == 'replayed'
+    run.return_value = {'status': 'blocked', 'mode': 'replay', 'input_pairs': 0}
+    with pytest.raises(SystemExit) as error:
+        service.main()
+    assert error.value.code == 2 and json.loads(capsys.readouterr().out)['status'] == 'blocked'
+    for reconnect in (False, True):
+        result = background_input.run_background(Task.RANDOM_PLAY, unavailable, reconnect=reconnect)
+        assert result['reason'] == 'replay_only' and result['input_pairs'] == 0
+    unavailable.assert_not_called()
 
 
 def test_stop_ignores_reused_pid(service):

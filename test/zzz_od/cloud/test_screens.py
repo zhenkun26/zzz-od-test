@@ -1,15 +1,38 @@
 """画面编辑器的保存和重载必须保留云校准，且不将它写进原始分档。"""
 
+import sys
 from types import SimpleNamespace
 
+import cv2
+import pytest
 import yaml
+from test.conftest import TestContext
 
 from one_dragon.base.geometry.point import Point
 from one_dragon.base.geometry.rectangle import Rect
+from one_dragon.base.screen import screen_utils
 from one_dragon.base.screen.screen_info import ScreenInfo
 from one_dragon.base.screen.screen_loader import ScreenContext
 from zzz_od.cloud.context import configure_cloud_screens
 from zzz_od.cloud.screens import CloudCvService, CloudScreenContext
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='Mac 云游戏内容区校准')
+def test_cloud_map_target_in_both_aspect_ratios(test_context: TestContext) -> None:
+    loader = CloudScreenContext()
+    loader.reload()
+    area = loader.get_area('大世界', '地图')
+    world = test_context.load_screen('大世界', '普通')
+    # 顶栏按宽度排布。向下扩展存档截图模拟 16:10 内容，再按实际采集路径归一到 1080p。
+    h, w = world.shape[:2]
+    tall = cv2.copyMakeBorder(world, 0, w * 10 // 16 - h, 0, 0, cv2.BORDER_REPLICATE)
+    ctx = SimpleNamespace(screen_loader=loader, tm=test_context.tm)
+    for frame in (world, cv2.resize(tall, (w, h))):
+        hit = screen_utils.find_template_coord_in_area(ctx, frame, '大世界', '地图')
+        assert hit is not None
+        assert area.rect.x1 <= hit.center.x < area.rect.x2
+        assert area.rect.y1 <= hit.center.y < area.rect.y2
+    assert area.to_dict() == test_context.screen_loader.get_area('大世界', '地图').to_dict()
 
 
 def test_editor_round_trip_reapplies_calibration(tmp_path, monkeypatch):

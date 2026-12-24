@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from one_dragon.base.controller.controller_base import ControllerBase
 from one_dragon.base.operation.operation_node import OperationNode
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 from zzz_od.application.hollow_zero.lost_void.context.lost_void_context import (
@@ -23,16 +22,20 @@ from zzz_od.application.hollow_zero.lost_void.operation.lost_void_move_by_det im
 
 
 @pytest.mark.skipif(sys.platform != 'darwin', reason='macOS 云窗口截图控制器')
-def test_lost_void_battle_probe_retries_on_lost_frame_then_resumes(monkeypatch):
-    from zzz_od.macos.controller import MacController
+def test_lost_void_battle_probe_retries_on_lost_frame_then_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from one_dragon.base.controller.pc_button import keyboard_mouse_controller
+    from zzz_od.macos import controller as mac
 
-    controller = object.__new__(MacController)
-    ControllerBase.__init__(controller)
     frame = np.ones((2, 3, 3), dtype=np.uint8)
     recovered = np.full_like(frame, 17)
     capture = Mock(side_effect=[frame, frame, None, recovered, recovered, recovered])
-    controller.game_win = SimpleNamespace(capture=capture, is_win_valid=False)
-    controller.btn_controller = Mock()
+    # 丢帧会同步撤销输入代次和窗口缓存。保留真实控制器，仅替换窗口与键鼠设备。
+    window = Mock(capture=capture, is_win_valid=False)
+    monkeypatch.setattr(mac, 'CloudWindow', Mock(return_value=window))
+    monkeypatch.setattr(keyboard_mouse_controller.keyboard, 'Controller', Mock)
+    monkeypatch.setattr(keyboard_mouse_controller.mouse, 'Controller', Mock)
+    monkeypatch.setattr(mac, '_CloudKeyboard', Mock())
+    controller = mac.MacController('screencapture', 1920, 1080)
     controller.stop_moving_forward = Mock()
     ctx = SimpleNamespace(controller=controller)
     ctx.lost_void = LostVoidContext(ctx)
@@ -50,6 +53,7 @@ def test_lost_void_battle_probe_retries_on_lost_frame_then_resumes(monkeypatch):
     assert missing.status == '未取得有效的游戏画面'
     assert op.last_screenshot is None
     recognize.assert_not_called()
+    window.invalidate_capture.assert_called_once_with()
 
     resumed = op._execute_one_round()
 

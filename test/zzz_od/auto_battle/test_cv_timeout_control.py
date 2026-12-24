@@ -1,23 +1,28 @@
-# -*- coding: utf-8 -*-
 """
 CV流水线超时控制功能专项测试
 """
 
 import os
-import unittest
 import time
-import numpy as np
+import unittest
+from contextlib import suppress
 from unittest.mock import MagicMock, patch
+
+import numpy as np
 
 # 尝试导入项目依赖类
 IMPORTS_AVAILABLE = False
 try:
     from one_dragon.base.cv_process.cv_pipeline import CvPipeline
-    from one_dragon.base.cv_process.cv_step import CvStep, CvPipelineContext
     from one_dragon.base.cv_process.cv_service import CvService
+    from one_dragon.base.cv_process.cv_step import CvPipelineContext, CvStep
     from zzz_od.auto_battle.target_state.target_state_checker import TargetStateChecker
     from zzz_od.context.zzz_context import ZContext
-    from zzz_od.game_data.target_state import DetectionTask, TargetStateDef, TargetCheckWay
+    from zzz_od.game_data.target_state import (
+        DetectionTask,
+        TargetCheckWay,
+        TargetStateDef,
+    )
     IMPORTS_AVAILABLE = True
 except ImportError:
     # 依赖不可用时，IMPORTS_AVAILABLE保持False
@@ -108,43 +113,45 @@ class TestCvTimeoutControl(unittest.TestCase):
         self.assertIsNotNone(context.error_str)
         self.assertIn("超时", context.error_str)
 
-    def test_cv_pipeline_execute_steps_timeout_check(self):
-        """测试CvPipeline在执行步骤过程中检查超时"""
+    def test_cv_pipeline_execute_steps_timeout_check(self) -> None:
+        """每步耗时 50 ms 时，80 ms 的预算允许执行两步，第三步必须被拦截。"""
         pipeline = CvPipeline()
+        elapsed = 0.0
 
         class SlowStep(CvStep):
-            def __init__(self, name):
+            def __init__(self, name: str) -> None:
                 super().__init__(name)
-                self.execute_count = 0
+                self.execute_count: int = 0
 
-            def execute(self, context):
+            def execute(self, context: CvPipelineContext) -> None:
+                nonlocal elapsed
                 self.execute_count += 1
-                # 模拟耗时操作
-                time.sleep(0.05)  # 50ms延迟
+                elapsed += 0.05
 
-        # 添加步骤
         step1 = SlowStep("step1")
         step2 = SlowStep("step2")
         step3 = SlowStep("step3")
 
         pipeline.steps = [step1, step2, step3]
 
-        # 设置一个很短的超时时间（小于所有步骤的总执行时间）
-        start_time = time.time()
-        context = pipeline.execute(self.test_image, start_time=start_time, timeout=0.08)  # 80ms超时
+        # 系统调度可能使一次 sleep 就耗尽预算。只替换两个被测模块的时钟，保留实际超时判定。
+        clock = MagicMock()
+        clock.time.side_effect = lambda: elapsed
+        with (
+            patch('one_dragon.base.cv_process.cv_step.time', clock),
+            patch('one_dragon.base.cv_process.cv_pipeline.time', clock),
+        ):
+            context = pipeline.execute(self.test_image, start_time=0.0, timeout=0.08)
 
-        # 应该在前两个步骤后超时，第三个步骤不应执行
         self.assertEqual(step1.execute_count, 1)
         self.assertEqual(step2.execute_count, 1)
-        # step3可能不会执行，但由于执行速度快，我们检查总执行时间
+        self.assertEqual(step3.execute_count, 0)
 
-        # 应该超时并失败
         self.assertFalse(context.success)
         self.assertIsNotNone(context.error_str)
         self.assertIn("超时", context.error_str)
-
-        # 验证总执行时间超过了超时限制
-        self.assertGreater(context.total_execution_time, 80)  # 应该超过80ms
+        self.assertGreater(context.total_execution_time, 80)
+        self.assertAlmostEqual(context.total_execution_time, 100)
 
     def test_cv_service_run_pipeline_with_timeout(self):
         """测试CvService运行流水线时的超时控制"""
@@ -296,18 +303,15 @@ class TestCvTimeoutControl(unittest.TestCase):
         """测试异步任务的超时控制"""
         # 创建模拟的自动战斗目标上下文
         try:
-            from zzz_od.auto_battle.auto_battle_target_context import AutoBattleTargetContext
-            from zzz_od.context.zzz_context import ZContext
-            from one_dragon.base.conditional_operation.operator import ConditionalOperator
+            from zzz_od.auto_battle.auto_battle_target_context import (
+                AutoBattleTargetContext,
+            )
 
             # 创建真实上下文
             ctx = ZContext()
             # 尝试不同的初始化方法
-            try:
+            with suppress(AttributeError):
                 ctx.init_by_config()
-            except AttributeError:
-                # 如果没有init_by_config方法，尝试其他方法
-                pass
 
             target_context = AutoBattleTargetContext(ctx)
 
