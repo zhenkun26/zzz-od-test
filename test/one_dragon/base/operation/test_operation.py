@@ -1,13 +1,19 @@
-"""普通控制器的 Operation 截图契约，在各平台执行。"""
+"""Operation 的截图契约与节点时长上限，在各平台执行。"""
 
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 
 from one_dragon.base.controller.controller_base import ControllerBase
+from one_dragon.base.operation.context_event_bus import ContextEventBus
 from one_dragon.base.operation.operation import Operation
-from one_dragon.base.operation.operation_node import OperationNode
+from one_dragon.base.operation.operation_node import (
+    NO_TIMEOUT,
+    OperationNode,
+    operation_node,
+)
 from one_dragon.base.operation.operation_round_result import OperationRoundResultEnum
 
 
@@ -61,3 +67,55 @@ def test_entry_can_probe_without_frame_inside_a_game_node(monkeypatch):
     outer._current_node = OperationNode('游戏中', recheck_frame, screenshot_before_round=False)
     assert outer._execute_one_round().result == OperationRoundResultEnum.RETRY
     assert controller.screenshot()[1] is None
+
+
+def _waiting_op(timeout_seconds: float | None, elapsed: float, child_seconds: float = 0) -> Operation:
+    op = Operation(SimpleNamespace(controller=None))
+    op._current_node = OperationNode('等待画面变化', timeout_seconds=timeout_seconds)
+    op._current_node_start_time = time.time() - elapsed
+    op._child_seconds_in_node = child_seconds
+    return op
+
+
+def test_node_without_declared_limit_times_out_on_its_own_time_only():
+    limit = Operation.DEFAULT_NODE_TIMEOUT_SECONDS
+    assert _waiting_op(None, limit + 20)._is_node_timeout()
+    # 节点里跑完整子流程的时间不算卡住
+    assert not _waiting_op(None, limit + 20, child_seconds=60)._is_node_timeout()
+
+
+def test_declared_limit_overrides_default():
+    elapsed = Operation.DEFAULT_NODE_TIMEOUT_SECONDS + 20
+    assert not _waiting_op(600, elapsed)._is_node_timeout()
+    assert _waiting_op(10, elapsed)._is_node_timeout()
+    assert not _waiting_op(NO_TIMEOUT, 10 ** 6)._is_node_timeout()
+
+
+def test_child_operation_time_is_charged_to_parent_node():
+    run_context = SimpleNamespace(
+        event_bus=ContextEventBus(), is_context_stop=False, is_context_pause=False, notify_pool=Mock(),
+    )
+    ctx = SimpleNamespace(
+        controller=None, run_context=run_context, notify_config=SimpleNamespace(enable_notify=False),
+    )
+
+    class Quiet(Operation):
+        def after_operation_done(self, result):
+            pass  # 收尾回调依赖完整上下文，与耗时归属无关
+
+    class Child(Quiet):
+        operation_usage_time = 150
+
+        @operation_node(name='子节点', is_start_node=True, screenshot_before_round=False)
+        def step(self):
+            return self.round_success()
+
+    class Parent(Quiet):
+        @operation_node(name='父节点', is_start_node=True, screenshot_before_round=False)
+        def step(self):
+            Child(ctx, need_check_game_win=False).execute()
+            return self.round_success()
+
+    parent = Parent(ctx, need_check_game_win=False)
+    assert parent.execute().success
+    assert parent._child_seconds_in_node == 150
