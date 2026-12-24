@@ -148,8 +148,9 @@ def test_script_settings_use_mac_controls_and_permission_gated_recording(desktop
 
     pages = AppSettingInterface(ctx)
     page = pages.findChild(desktop.MacSettingEnvInterface, 'setting_env_interface')
-    pages.pivot.widget(page.objectName()).click()
-    assert pages.stacked_widget.currentWidget() is page
+    pages._rows[page.objectName()].clicked.emit(page.objectName())
+    pages.on_interface_shown()
+    assert pages.stacked_widget.currentWidget().sub_interface is page
     app.processEvents()
     app.processEvents()
     assert page.screenshot_method_opt.isHidden()
